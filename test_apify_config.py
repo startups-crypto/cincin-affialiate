@@ -23,5 +23,20 @@ class ApifyConfigTests(unittest.TestCase):
             self.assertNotIn('bad-secret-value',str(caught.exception))
     def test_alias_supported(self):
         with patch.dict(os.environ,{'APIFY_TOKEN':'token'}):self.assertEqual(apify_access({}),(True,'token'))
-    def test_string_false_is_rejected(self):
-        with self.assertRaises(ValueError):apify_access({'apify':{'enabled':'false'}})
+    def test_string_false_is_parsed_safely(self):
+        self.assertEqual(apify_access({'apify':{'enabled':'false'}}),(False,''))
+    def test_railway_quoted_flag_is_accepted(self):
+        with patch.dict(os.environ,{'APIFY_ENABLED':'\"true\"','APIFY_API_TOKEN':'token'}):
+            self.assertEqual(apify_access({}),(True,'token'))
+
+    def test_parse_error_reports_location_not_secret(self):
+        from settings import load_settings
+        with patch.dict(os.environ,{'CONFIG_TOML':'[telegram]\ntoken = BAD_SECRET_VALUE\n'}):
+            with self.assertRaises(ValueError) as caught:load_settings()
+            self.assertIn('Строка 2',str(caught.exception))
+            self.assertNotIn('BAD_SECRET_VALUE',str(caught.exception))
+    def test_env_flag_error_names_field(self):
+        from settings import load_settings
+        with patch.dict(os.environ,{'CONFIG_TOML':'[telegram]','APIFY_ENABLED':'bad'}):
+            with self.assertRaises(ValueError) as caught:load_settings()
+            self.assertIn('APIFY_ENABLED',str(caught.exception))

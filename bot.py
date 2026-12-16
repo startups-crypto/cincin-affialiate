@@ -16,6 +16,7 @@ from settings import settings
 from partner_program import PartnerProgram
 from materials import MaterialKit
 from account_flow import AccountFlow
+from background import BackgroundChecks
 from social import Apify, SocialUnavailable, publication, stored_url, PLATFORMS, resolve_tiktok_url
 
 settings.validate()
@@ -30,6 +31,7 @@ material_kit = MaterialKit(store,ROOT,settings.telegram_token.split(':',1)[0])
 account_flow = AccountFlow(store)
 apify = Apify(store,settings)
 terms_flow = TermsFlow(store)
+background_checks = BackgroundChecks()
 log = logging.getLogger('cincin')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(levelname)s %(message)s')
 logging.getLogger('httpx').setLevel(logging.WARNING)
@@ -51,6 +53,7 @@ def menu(uid):
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 async def start(update, context):
+    context.user_data.pop('state',None)
     u = store.user(update.effective_user.id, update.effective_user.full_name, update.effective_user.username or '')
     if staff(u['id']):
         await manager_panel.home(update, context)
@@ -95,7 +98,10 @@ async def callback(update, context):
     uid = update.effective_user.id
     u = store.user(uid, update.effective_user.full_name, update.effective_user.username or '')
     if q.data.startswith('mgr:'):
-        await manager_panel.handle_callback(update, context)
+        if staff(uid) and q.data.split(':')[1] in ('approve','prepare'):
+            await background_checks.launch(uid,context.application,q.message,lambda:manager_panel.handle_callback(update,context))
+        else:
+            await manager_panel.handle_callback(update, context)
         return
     if q.data.startswith('terms:'):
         await terms_flow.next(update, context)
@@ -219,18 +225,27 @@ async def text(update, context):
     if state:
         kind = state[0]
         if kind == 'video':
+            account=next((a for a in account_flow.accounts(uid) if len(state)>1 and a['id']==state[1]),None)
+            if account and account['platform']!='youtube':
+                if background_checks.running(uid):
+                    await update.message.reply_text('⏳ Проверка ещё выполняется. Дождитесь результата; меню доступно.');return
+                context.user_data.pop('state',None)
+                async def submit():
+                    result=await add_video(uid,message,state[1])
+                    await update.message.reply_text(result)
+                await background_checks.launch(uid,context.application,update.message,submit)
+                return
             result = await add_video(uid, message, state[1] if len(state)>1 else None)
             await update.message.reply_text(result)
         elif kind == 'social_account':
-            platform=state[1]
-            await update.message.reply_text('⏳ Проверяю профиль и код в описании…')
-            account=await apify.profile(platform,message)
-            if u['code'] not in account['bio']:raise ValueError('Код не найден в описании аккаунта. Добавьте код, подождите несколько минут и отправьте ссылку повторно.')
-            existing=store.one('SELECT user_id FROM social_accounts WHERE id=?',(account['id'],))
-            if existing and existing['user_id']!=uid:raise ValueError('Этот аккаунт уже подключён другим автором. Обратитесь в поддержку.')
-            store.run('INSERT INTO social_accounts VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,url=excluded.url',(account['id'],uid,platform,account['remote_id'],account['username'],account['title'],account['url']))
-            store.audit(uid,'connect_social',platform+':'+account['id'])
-            await update.message.reply_text('✅ Аккаунт подключён. Теперь нажмите «📹 Добавить ролик».')
+            if background_checks.running(uid):
+                await update.message.reply_text('⏳ Проверка ещё выполняется. Дождитесь результата; меню доступно.');return
+            context.user_data.pop('state',None)
+            async def connect():
+                await connect_social_account(uid,state[1],message)
+                await update.message.reply_text('✅ Аккаунт подключён. Теперь нажмите «📹 Добавить ролик».')
+            await background_checks.launch(uid,context.application,update.message,connect)
+            return
         elif kind == 'channel':
             c = await asyncio.to_thread(youtube.channel, message)
             if u['code'] not in c['snippet'].get('description', ''):
@@ -489,6 +504,16 @@ async def fetch_videos(videos, fresh=False):
         if urls:result += await apify.videos(platform,urls,ttl=0 if fresh else 300)
     return result
 
+async def connect_social_account(uid,platform,text):
+    account=await apify.profile(platform,text)
+    user=store.user(uid)
+    if user['blocked'] or not user['accepted']:raise ValueError('Участие заблокировано или условия не приняты.')
+    if user['code'] not in account['bio']:raise ValueError('Код не найден в описании аккаунта. Добавьте код, подождите несколько минут, затем снова нажмите «Подключить аккаунт» и отправьте профиль.')
+    existing=store.one('SELECT user_id FROM social_accounts WHERE id=?',(account['id'],))
+    if existing and existing['user_id']!=uid:raise ValueError('Этот аккаунт уже подключён другим автором. Обратитесь в поддержку.')
+    store.run('INSERT INTO social_accounts VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,url=excluded.url',(account['id'],uid,platform,account['remote_id'],account['username'],account['title'],account['url']))
+    store.audit(uid,'connect_social',platform+':'+account['id'])
+
 async def add_social_video(uid,text,account):
     if account['platform']=='tiktok':text=await asyncio.to_thread(resolve_tiktok_url,text)
     vid,url=publication(account['platform'],text)
@@ -498,6 +523,7 @@ async def add_social_video(uid,text,account):
     items=await apify.videos(account['platform'],[url])
     remote=next((v for v in items if v['id']==vid),None)
     if not remote:raise SocialUnavailable('Ролик не найден или недоступен. Проверьте публичность и ссылку.')
+    if store.user(uid)['blocked']:raise ValueError('Участие заблокировано. Обратитесь в поддержку.')
     if remote['account_id']!=account['id']:raise ValueError('Ролик опубликован в другом аккаунте. Выберите аккаунт, которому он принадлежит.')
     published=datetime.fromisoformat(remote['snippet']['publishedAt'])
     user=store.user(uid)
@@ -618,7 +644,7 @@ def diagnostic_status():
     commit=os.environ.get('RAILWAY_GIT_COMMIT_SHA','')[:12] or 'не передана Railway'
     source='CONFIG_TOML' if os.environ.get('CONFIG_TOML') is not None else 'config.toml'
     token_source='APIFY_API_TOKEN' if os.environ.get('APIFY_API_TOKEN') else 'APIFY_TOKEN' if os.environ.get('APIFY_TOKEN') else '[apify] в '+source
-    return ('Диагностика apify-config-v2\n'
+    return ('Диагностика apify-config-v3-background\n'
             'Ревизия: '+commit+'\n'
             'Конфигурация: '+source+'\n'
             'Apify включён: '+('да' if settings.apify_enabled else 'нет')+'\n'
@@ -637,7 +663,7 @@ async def initialized(app):
     await app.bot.set_my_commands([('start','Главное меню'),('id','Мой Telegram ID'),('support','Связаться с поддержкой'),('terms','Условия пользования'),('cancel','Отменить действие'),('admin','Панель менеджера')])
     app.job_queue.run_repeating(refresh, interval=settings.views_interval, first=15, job_kwargs={'max_instances': 1})
     app.job_queue.run_repeating(sync_partner, interval=settings.partner_interval, first=3, job_kwargs={'max_instances': 1})
-    log.info('apify-config-v2: enabled=%s token_present=%s',settings.apify_enabled,bool(settings.apify_token))
+    log.info('apify-config-v3-background: enabled=%s token_present=%s',settings.apify_enabled,bool(settings.apify_token))
     log.info('Local bot started; views interval %s seconds', settings.views_interval)
     log.info('User database directory: %s', settings.data_dir)
 

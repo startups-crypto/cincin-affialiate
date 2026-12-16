@@ -85,6 +85,29 @@ class SocialIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.s.balance(1),1000)
         with self.assertRaises(ValueError):self.s.pay(pid,'a'*64,10)
 
+    async def test_profile_check_does_not_block_start_or_clear_new_input(self):
+        import asyncio
+        from background import BackgroundChecks
+        gate=asyncio.Event()
+        async def slow_profile(platform,text):
+            await gate.wait()
+            return {'id':'account2','remote_id':'456','username':'creator2','title':'Creator2','url':'https://www.instagram.com/creator2/','bio':self.s.user(1)['code']}
+        self.bot.apify.profile=AsyncMock(side_effect=slow_profile)
+        checks=BackgroundChecks()
+        update=NS(effective_user=NS(id=1,full_name='Author',username='author'),message=NS(text='https://www.instagram.com/creator2/',reply_text=AsyncMock()))
+        update.effective_message=update.message
+        context=NS(user_data={'state':('social_account','instagram')},application=NS(create_task=asyncio.create_task))
+        with patch.object(self.bot,'background_checks',checks):
+            await self.bot.text(update,context)
+            await asyncio.sleep(0)
+            self.assertTrue(checks.running(1))
+            await self.bot.start(update,context)
+            self.assertIn('С возвращением',update.message.reply_text.call_args.args[0])
+            context.user_data['state']=('wallet',)
+            task=checks.tasks[1];gate.set();await task
+            self.assertEqual(context.user_data['state'],('wallet',))
+            self.assertIsNotNone(self.s.one("SELECT id FROM social_accounts WHERE id='account2'"))
+
 class MigrationTests(unittest.TestCase):
     def test_existing_users_videos_balance_and_consent_survive_schema_extension(self):
         from pathlib import Path

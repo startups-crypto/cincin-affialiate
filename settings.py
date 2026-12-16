@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import os
 import math
+import re
 import tomllib
 
 ROOT = Path(__file__).resolve().parent
@@ -78,19 +79,27 @@ class Settings:
         if self.views_interval<30 or self.partner_interval<30:
             raise ValueError('Интервалы обновления в config.toml должны быть не меньше 30 секунд.')
 
+def boolean_flag(value,label):
+    if isinstance(value,bool):return value
+    if isinstance(value,str):
+        value=value.strip().strip('"').strip("'").lower()
+        if value in ('true','1','yes'):return True
+        if value in ('false','0','no'):return False
+    raise ValueError(label+' должен быть true или false.')
+
 def apify_access(data):
     section=data.get('apify',{})
+    if not isinstance(section,dict):raise ValueError('[apify] должен быть отдельным разделом TOML.')
     env_token=(os.environ.get('APIFY_API_TOKEN') or os.environ.get('APIFY_TOKEN') or '').strip()
     token=env_token or str(section.get('api_token') or section.get('api_key') or section.get('token') or '').strip()
     flag=os.environ.get('APIFY_ENABLED')
-    if flag is not None:
-        if flag.strip().lower() not in ('true','false','1','0','yes','no'):
-            raise ValueError('APIFY_ENABLED должен быть true или false.')
-        enabled=flag.strip().lower() in ('true','1','yes')
-    else:
-        enabled=True if env_token else section.get('enabled',bool(token))
-    if not isinstance(enabled,bool):raise ValueError('apify.enabled должен быть true или false без кавычек.')
+    if flag is not None:enabled=boolean_flag(flag,'APIFY_ENABLED')
+    else:enabled=True if env_token else boolean_flag(section.get('enabled',bool(token)),'apify.enabled')
     return enabled,token
+
+def config_number(data,section,key,kind,default):
+    try:return kind(data.get(section,{}).get(key,default))
+    except (ValueError,TypeError):raise ValueError(section+'.'+key+' должен содержать число без знака валюты.') from None
 
 def load_settings(path=CONFIG_PATH):
     path=Path(path)
@@ -100,7 +109,19 @@ def load_settings(path=CONFIG_PATH):
         source=path.read_text()
     try:
         data=tomllib.loads(source.lstrip('\ufeff'))
-        apify_enabled,apify_token=apify_access(data)
+    except tomllib.TOMLDecodeError as error:
+        location=re.search(r'at line (\d+), column (\d+)',str(error))
+        where=(' Строка '+location[1]+', столбец '+location[2]+'.') if location else ' Ошибка у конца содержимого.'
+        raise ValueError('Не удалось прочитать CONFIG_TOML/config.toml.'+where+' Вставьте полное содержимое TOML без Markdown-ограждений и внешних кавычек.') from None
+    for section in ('telegram','youtube','google_sheets','tracknow','polling','storage','support','apify'):
+        if not isinstance(data.get(section,{}),dict):raise ValueError('['+section+'] должен быть отдельным разделом TOML.')
+    if not isinstance(data.get('google_sheets',{}).get('service_account',{}),dict):
+        raise ValueError('[google_sheets.service_account] должен быть разделом TOML.')
+    apify_enabled,apify_token=apify_access(data)
+    social_interval=config_number(data,'apify','interval_seconds',int,86400)
+    run_cap=config_number(data,'apify','max_run_usd',float,0.50)
+    daily_cap=config_number(data,'apify','max_daily_usd',float,1.0)
+    try:
         telegram=data.get('telegram',{});youtube=data.get('youtube',{})
         google=data.get('google_sheets',{});partner=data.get('tracknow',{});polling=data.get('polling',{})
         account={'type':'service_account','token_uri':'https://oauth2.googleapis.com/token','universe_domain':'googleapis.com',**google.get('service_account',{})}
@@ -120,11 +141,11 @@ def load_settings(path=CONFIG_PATH):
                         apify_tiktok_actor=data.get('apify',{}).get('tiktok_actor','clockworks/tiktok-scraper'),
                         apify_instagram_actor=data.get('apify',{}).get('instagram_actor','apify/instagram-reel-scraper'),
                         apify_instagram_profile_actor=data.get('apify',{}).get('instagram_profile_actor','apify/instagram-profile-scraper'),
-                        social_interval=int(data.get('apify',{}).get('interval_seconds',86400)),
-                        apify_run_cap=float(data.get('apify',{}).get('max_run_usd',0.50)),
-                        apify_daily_cap=float(data.get('apify',{}).get('max_daily_usd',1.0)),
+                        social_interval=social_interval,
+                        apify_run_cap=run_cap,
+                        apify_daily_cap=daily_cap,
                         support_username=('cincinpartners_support' if data.get('support',{}).get('username','').lstrip('@').lower() in ('','cincinb2b') else data['support']['username'].lstrip('@')))
-    except (tomllib.TOMLDecodeError,ValueError,TypeError,AttributeError):
+    except (ValueError,TypeError,AttributeError):
         raise ValueError('Неверный формат CONFIG_TOML или config.toml. Сверьте содержимое с config.example.toml.') from None
 
 settings=load_settings()
