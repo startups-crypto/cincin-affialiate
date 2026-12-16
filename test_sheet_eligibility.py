@@ -50,4 +50,19 @@ class SheetEligibilityTests(unittest.TestCase):
         overview=next(d for d in payload['data'] if d['range']=="'Обзор'!A1")['values']
         self.assertEqual([row[0] for row in overview[1:]],['1'])
 
+    def test_social_metadata_and_real_urls_preserve_income_columns(self):
+        self.s.save_partner_link(1,338,'https://tracking.example/exchange')
+        self.s.run('INSERT INTO social_accounts VALUES(?,?,?,?,?,?,?)',('account',1,'instagram','123','creator','Creator','https://www.instagram.com/creator/'))
+        self.s.run("INSERT INTO videos(id,user_id,title,published,deadline) VALUES('ig_ABC_def123',1,'Reel','2026-12-16','2027-02-14')")
+        self.s.run('INSERT INTO video_sources VALUES(?,?,?,?)',('ig_ABC_def123','instagram','https://www.instagram.com/reel/ABC_def123/','account'))
+        response=Mock(ok=True);response.json.return_value={'sheets':[{'properties':{'title':t}} for t in ('Обзор','Выплаты','Условия','Автор 1')]}
+        sheets=Sheets.__new__(Sheets);sheets.url='https://sheets.example/test';sheets.lock=threading.RLock();sheets.session=Mock()
+        sheets.session.get.return_value=response;sheets.session.post.return_value=response
+        sheets.sync(self.s)
+        payload=next(c.kwargs['json'] for c in sheets.session.post.call_args_list if '/values:batchUpdate' in c.args[0])
+        blocks={d['range']:d['values'] for d in payload['data']}
+        self.assertEqual(blocks["'Автор 1'!A1"][1][0],'https://www.instagram.com/reel/ABC_def123/')
+        self.assertEqual(blocks["'Автор 1'!R1"][1],['📸 Instagram Reels','Creator','https://www.instagram.com/creator/'])
+        self.assertIn("'Автор 1'!L1",blocks)
+
 if __name__=='__main__':unittest.main()

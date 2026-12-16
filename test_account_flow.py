@@ -50,3 +50,25 @@ class AccountFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.flow.callback(update,self.context)
         self.assertNotIn('state',self.context.user_data)
         self.assertEqual(self.flow.accounts(1),[])
+
+    async def test_social_platform_visible_only_for_verified_connected_account(self):
+        from unittest.mock import patch
+        from dataclasses import replace
+        from settings import Settings
+        self.store.run('INSERT INTO social_accounts VALUES(?,?,?,?,?,?,?)',('social1',1,'tiktok','123','creator','Creator','https://www.tiktok.com/@creator'))
+        with patch('account_flow.settings',replace(Settings(),apify_enabled=True,apify_token='fake')):
+            await self.flow.choose_platform(self.message,1)
+            rows=self.message.reply_text.call_args.kwargs['reply_markup'].inline_keyboard
+            self.assertEqual([b.callback_data for row in rows for b in row],['accounts:platform:tiktok'])
+            await self.flow.select_account(self.message,self.context,1,'social1')
+            self.assertEqual(self.context.user_data['state'],('video','social1'))
+
+    async def test_social_connect_requires_bio_code_not_password(self):
+        from unittest.mock import patch
+        from dataclasses import replace
+        from settings import Settings
+        update=SimpleNamespace(effective_user=SimpleNamespace(id=1),callback_query=SimpleNamespace(data='accounts:connect:instagram',message=self.message))
+        with patch('account_flow.settings',replace(Settings(),apify_enabled=True,apify_token='fake')):
+            await self.flow.callback(update,self.context)
+        self.assertEqual(self.context.user_data['state'],('social_account','instagram'))
+        self.assertIn(self.store.user(1)['code'],self.message.reply_text.call_args.args[0])

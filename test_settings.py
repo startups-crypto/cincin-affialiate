@@ -70,4 +70,11 @@ campaign_title="test"
                 self.assertEqual(second.user(11)['role'],'owner')
                 second.db.close()
 
+    def test_apify_secret_hidden_and_legacy_defaults_safe(self):
+        from dataclasses import replace
+        base=load_settings(Path(__file__).parent/'config.example.toml')
+        self.assertFalse(base.apify_enabled)
+        self.assertNotIn('APIFY-SECRET',repr(replace(base,apify_token='APIFY-SECRET')))
+        self.assertEqual(base.social_interval,86400)
+
 if __name__=='__main__':unittest.main()

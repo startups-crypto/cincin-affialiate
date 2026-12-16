@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import logging
 import re
 import sqlite3
+import requests
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 from core import Store, ROOT, now, iso, video_id, MSK, contains_partner_link
@@ -14,6 +15,7 @@ from settings import settings
 from partner_program import PartnerProgram
 from materials import MaterialKit
 from account_flow import AccountFlow
+from social import Apify, SocialUnavailable, publication, stored_url, PLATFORMS, resolve_tiktok_url
 
 settings.validate()
 
@@ -25,6 +27,7 @@ campaign_id = settings.tracknow_campaign_id
 partner_program = PartnerProgram(store,tracknow,settings)
 material_kit = MaterialKit(store,ROOT,settings.telegram_token.split(':',1)[0])
 account_flow = AccountFlow(store)
+apify = Apify(store,settings)
 terms_flow = TermsFlow(store)
 log = logging.getLogger('cincin')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(name)s %(levelname)s %(message)s')
@@ -81,7 +84,7 @@ async def review(update, context):
     uid = int(context.args[0])
     store.claim_review(uid, update.effective_user.id)
     for v in store.rows('SELECT * FROM videos WHERE user_id=? ORDER BY published', (uid,)):
-        await update.message.reply_text(f"https://youtube.com/shorts/{v['id']}\n{v['title']}\nПросмотры: {v['views']:,}\nНачислено: {money(v['earned'])}\nПроверка: {v['status']}\n{v['reason']}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ Одобрить', callback_data='approve:' + v['id']), InlineKeyboardButton('❌ Отклонить', callback_data='reject:' + v['id'])]]))
+        await update.message.reply_text(f"{stored_url(store,v)}\n{v['title']}\nПросмотры: {v['views']:,}\nНачислено: {money(v['earned'])}\nПроверка: {v['status']}\n{v['reason']}", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('✅ Одобрить', callback_data='approve:' + v['id']), InlineKeyboardButton('❌ Отклонить', callback_data='reject:' + v['id'])]]))
     if not store.one('SELECT 1 FROM videos WHERE user_id=?', (uid,)):
         await update.message.reply_text('У автора пока нет роликов.')
 
@@ -128,7 +131,7 @@ async def callback(update, context):
         if not v or v['status'] == 'rejected':
             raise ValueError('Отклонённый ролик нельзя одобрить повторно. Обратитесь к владельцу.')
         store.claim_review(v['user_id'],uid)
-        remote = await asyncio.to_thread(youtube.videos, [vid])
+        remote = await fetch_videos([v], fresh=True)
         if not remote or remote[0]['status'].get('privacyStatus') != 'public':
             raise ValueError('Видео недоступно. Одобрение невозможно.')
         if not await check_video_link(context, v, remote[0]):
@@ -136,7 +139,7 @@ async def callback(update, context):
         store.run("UPDATE videos SET status='approved',reason='' WHERE id=?", (vid,))
         store.audit(uid, 'approve', vid)
         await q.message.reply_text('Ролик одобрен.')
-        await context.bot.send_message(v['user_id'], f'Менеджер одобрил ролик: https://youtube.com/shorts/{vid}')
+        await context.bot.send_message(v['user_id'], f'Менеджер одобрил ролик: {stored_url(store,v)}')
     elif staff(uid) and q.data.startswith('reject:'):
         v = store.one('SELECT * FROM videos WHERE id=?',(q.data.split(':',1)[1],))
         if not v:raise ValueError('Ролик не найден.')
@@ -149,6 +152,9 @@ async def cancel(update, context):
     await update.message.reply_text('Действие отменено.', reply_markup=menu(update.effective_user.id))
 
 async def add_video(uid, text, channel_id=None):
+    account=next((a for a in account_flow.accounts(uid) if a['id']==channel_id),None) if channel_id else None
+    if account and account['platform']!='youtube':
+        return await add_social_video(uid,text,account)
     vid = video_id(text)
     if store.one('SELECT 1 FROM videos WHERE id=?', (vid,)):
         raise ValueError('Этот ролик уже добавлен.')
@@ -182,6 +188,7 @@ async def add_video(uid, text, channel_id=None):
     store.run('INSERT INTO videos(id,user_id,title,published,deadline) VALUES(?,?,?,?,?)', (vid, uid, v['snippet']['title'], iso(published), iso(published + timedelta(days=60))))
     store.record_link_check(vid, matched['link'], True)
     store.run('INSERT INTO video_campaigns VALUES(?,?)',(vid,matched['campaign_id']))
+    store.run('INSERT INTO video_sources VALUES(?,?,?,?)',(vid,'youtube','https://youtube.com/shorts/'+vid,v['snippet']['channelId']))
     store.update_views(vid, int(v['statistics'].get('viewCount', 0)))
     return '✅ Ролик добавлен. Партнёрская ссылка найдена в описании. Просмотры и наличие ссылки отслеживаются автоматически; формат Shorts и баннер проверит менеджер перед выплатой.'
 
@@ -213,6 +220,16 @@ async def text(update, context):
         if kind == 'video':
             result = await add_video(uid, message, state[1] if len(state)>1 else None)
             await update.message.reply_text(result)
+        elif kind == 'social_account':
+            platform=state[1]
+            await update.message.reply_text('⏳ Проверяю профиль и код в описании…')
+            account=await apify.profile(platform,message)
+            if u['code'] not in account['bio']:raise ValueError('Код не найден в описании аккаунта. Добавьте код, подождите несколько минут и отправьте ссылку повторно.')
+            existing=store.one('SELECT user_id FROM social_accounts WHERE id=?',(account['id'],))
+            if existing and existing['user_id']!=uid:raise ValueError('Этот аккаунт уже подключён другим автором. Обратитесь в поддержку.')
+            store.run('INSERT INTO social_accounts VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,url=excluded.url',(account['id'],uid,platform,account['remote_id'],account['username'],account['title'],account['url']))
+            store.audit(uid,'connect_social',platform+':'+account['id'])
+            await update.message.reply_text('✅ Аккаунт подключён. Теперь нажмите «📹 Добавить ролик».')
         elif kind == 'channel':
             c = await asyncio.to_thread(youtube.channel, message)
             if u['code'] not in c['snippet'].get('description', ''):
@@ -238,7 +255,7 @@ async def text(update, context):
             if len(message) < 5: raise ValueError('Опишите причину отказа подробнее.')
             store.reject(vid, message, uid)
             v = store.one('SELECT * FROM videos WHERE id=?', (vid,))
-            await context.bot.send_message(v['user_id'], f'Отказ по ролику https://youtube.com/shorts/{vid}\nПричина: {message}\nНевыплаченное вознаграждение за этот ролик отменено.')
+            await context.bot.send_message(v['user_id'], f'Отказ по ролику {stored_url(store,v)}\nПричина: {message}\nНевыплаченное вознаграждение за этот ролик отменено.')
             await update.message.reply_text('Отказ сохранён, автор уведомлён.')
         context.user_data.pop('state', None)
         return
@@ -247,12 +264,14 @@ async def text(update, context):
     elif message in ('➕ Подключить аккаунт', '➕ Подключить канал'):
         await account_flow.connect_menu(update.message)
     elif message in ('📺 Мои аккаунты', '📺 Мои каналы'):
-        rows = store.rows('SELECT * FROM channels WHERE user_id=?', (uid,))
-        await update.message.reply_text('\n'.join(f'{c["title"]}\nhttps://youtube.com/channel/{c["id"]}' for c in rows) or 'Каналов пока нет.')
+        rows = account_flow.accounts(uid)
+        for account in rows:
+            await update.message.reply_text(PLATFORMS[account['platform']]+'\n'+account['title']+'\n'+account['url'])
+        if not rows:await update.message.reply_text('Аккаунтов пока нет.')
     elif message == '📊 Мои ролики':
         rows = store.rows('SELECT * FROM videos WHERE user_id=? ORDER BY published DESC LIMIT 20', (uid,))
         for v in rows:
-            await update.message.reply_text(f'https://youtube.com/shorts/{v["id"]}\nПросмотры: {v["views"]:,}\nРасчёт: {money(v["earned"])}\nПроверка: {v["status"]}\nКонец учёта: {v["deadline"]}\n{v["reason"]}')
+            await update.message.reply_text(f'{stored_url(store,v)}\nПросмотры: {v["views"]:,}\nРасчёт: {money(v["earned"])}\nПроверка: {v["status"]}\nКонец учёта: {v["deadline"]}\n{v["reason"]}')
         if not rows: await update.message.reply_text('Роликов пока нет.')
     elif message == '💰 Баланс':
         await sync_partner(context)
@@ -398,7 +417,7 @@ async def staff_command(update, context):
         await sync_partner(context, required=True)
         if refresh_lock.locked():
             async with refresh_lock: pass
-        await refresh(context)
+        await refresh(context,force=True,user_id=target)
         pid = store.prepare_payout(target, actor)
         await update.message.reply_text(f'Выплата №{pid} подготовлена. /payouts — реквизиты. После фактического перевода укажите /paid {pid} ХЭШ')
         return
@@ -459,41 +478,99 @@ async def sync_partner(context, required=False):
                 await context.bot.send_message(uid, f'{name}: {"начисление" if delta>0 else "корректировка"} {money(delta)}.\nОбщий баланс: {money(store.balance(uid))}\nПодробности — в разделе «Баланс».')
             except Exception: log.warning('Could not deliver income notification to user %s', uid)
 
-async def refresh(context):
+async def fetch_videos(videos, fresh=False):
+    result=[]
+    yt=[v['id'] for v in videos if not store.one("SELECT 1 FROM video_sources WHERE video_id=? AND platform!='youtube'",(v['id'],))]
+    if yt:result += await asyncio.to_thread(youtube.videos,yt)
+    for platform in ('tiktok','instagram'):
+        sources=[store.one('SELECT * FROM video_sources WHERE video_id=? AND platform=?',(v['id'],platform)) for v in videos]
+        urls=[r['url'] for r in sources if r]
+        if urls:result += await apify.videos(platform,urls,ttl=0 if fresh else 300)
+    return result
+
+async def add_social_video(uid,text,account):
+    if account['platform']=='tiktok':text=await asyncio.to_thread(resolve_tiktok_url,text)
+    vid,url=publication(account['platform'],text)
+    if store.one('SELECT 1 FROM videos WHERE id=?',(vid,)):raise ValueError('Этот ролик уже добавлен.')
+    links=store.partner_links(uid)
+    if not links:raise ValueError('Сначала получите партнёрскую ссылку и добавьте её в описание ролика.')
+    items=await apify.videos(account['platform'],[url])
+    remote=next((v for v in items if v['id']==vid),None)
+    if not remote:raise SocialUnavailable('Ролик не найден или недоступен. Проверьте публичность и ссылку.')
+    if remote['account_id']!=account['id']:raise ValueError('Ролик опубликован в другом аккаунте. Выберите аккаунт, которому он принадлежит.')
+    published=datetime.fromisoformat(remote['snippet']['publishedAt'])
+    user=store.user(uid)
+    if published<datetime.fromisoformat(user['joined']):raise ValueError('Принимаются только новые ролики после принятия условий.')
+    if not timedelta(0)<=now()-published<=timedelta(hours=24):raise ValueError('Ссылку нужно подать в течение 24 часов с публикации.')
+    matched=next((link for link in links if contains_partner_link(remote['snippet']['description'],link['link'])),None)
+    if not matched:raise ValueError('В описании ролика не найдена ваша партнёрская ссылка. Добавьте её и повторите отправку.')
+    with store.db:
+        store.db.execute('INSERT INTO videos(id,user_id,title,published,deadline) VALUES(?,?,?,?,?)',(vid,uid,remote['snippet']['title'],iso(published),iso(published+timedelta(days=60))))
+        store.db.execute('INSERT INTO video_sources VALUES(?,?,?,?)',(vid,account['platform'],remote['url'],account['id']))
+        store.db.execute('INSERT INTO video_campaigns VALUES(?,?)',(vid,matched['campaign_id']))
+    store.record_link_check(vid,matched['link'],True)
+    store.update_views(vid,int(remote['statistics']['viewCount']))
+    return '✅ Ролик добавлен. Просмотры и партнёрская ссылка отслеживаются. Начисления предварительные, до проверки менеджером.'
+
+async def refresh(context, force=False, user_id=None):
     if refresh_lock.locked(): return
     async with refresh_lock:
-        videos = store.rows("""SELECT v.* FROM videos v WHERE v.status!='rejected' AND
-            (v.final=0 OR EXISTS(SELECT 1 FROM ledger l WHERE l.source='views' AND l.external_id LIKE v.id||':%'
-             AND NOT EXISTS(SELECT 1 FROM payout_items i JOIN payouts p ON p.id=i.payout_id WHERE i.ledger_id=l.id AND p.status='paid')
-             AND NOT EXISTS(SELECT 1 FROM ledger r WHERE r.source='reversal' AND r.external_id=CAST(l.id AS TEXT))))""")
-        for offset in range(0, len(videos), 50):
-            batch = videos[offset:offset+50]
-            items = await asyncio.to_thread(youtube.videos, [v['id'] for v in batch])
-            found = {v['id']: v for v in items}
-            for v in batch:
-                remote = found.get(v['id'])
-                if not remote or remote['status'].get('privacyStatus') != 'public':
-                    # Temporary API absence is not proof of deletion. Flag for manual review.
-                    if v['reason'] != 'Видео недоступно: требуется ручная проверка':
-                        store.run("UPDATE videos SET status='pending',reason=? WHERE id=?", ('Видео недоступно: требуется ручная проверка', v['id']))
-                        store.audit(0, 'video_unavailable', v['id'])
-                        for manager in store.rows("SELECT id FROM users WHERE role IN ('owner','manager') AND blocked=0"):
-                            try:
-                                await context.bot.send_message(manager['id'], f'Видео недоступно: https://youtube.com/shorts/{v["id"]}\nАвтор {v["user_id"]}. Одобрение снято до ручной проверки.')
-                            except Exception:
-                                log.warning('Could not deliver video availability notification')
+        videos=store.rows("""SELECT v.* FROM videos v WHERE v.status!='rejected' AND
+          (v.final=0 OR EXISTS(SELECT 1 FROM ledger l WHERE l.source='views' AND l.amount>0
+          AND substr(l.external_id,1,length(v.id)+1)=v.id||':'
+          AND NOT EXISTS(SELECT 1 FROM payout_items i JOIN payouts p ON p.id=i.payout_id WHERE i.ledger_id=l.id AND p.status='paid')
+          AND NOT EXISTS(SELECT 1 FROM ledger r WHERE r.source='reversal' AND r.external_id=CAST(l.id AS TEXT))))""")
+        if user_id is not None:videos=[v for v in videos if v['user_id']==user_id]
+        failed=False
+        for platform in ('youtube','tiktok','instagram'):
+            selected=[]
+            for v in videos:
+                src=store.one('SELECT * FROM video_sources WHERE video_id=?',(v['id'],))
+                if (src['platform'] if src else 'youtube')!=platform:continue
+                # Finalise the last sample from within the agreed window, even during an API outage.
+                if not v['final'] and now()>=datetime.fromisoformat(v['deadline']):store.update_views(v['id'],v['views'])
+                interval=settings.views_interval if platform=='youtube' else settings.social_interval
+                if not force and v['checked'] and (now()-datetime.fromisoformat(v['checked'])).total_seconds()<interval:continue
+                selected.append(v)
+            size=50 if platform=='youtube' else 20
+            for offset in range(0,len(selected),size):
+                batch=selected[offset:offset+size]
+                try:items=await fetch_videos(batch,fresh=force)
+                except (ValueError,requests.RequestException) as exc:
+                    failed=True
+                    for v in batch:mark_unavailable(v)
+                    log.warning('Statistics unavailable for %s: %s',platform,type(exc).__name__)
                     continue
-                if not await check_video_link(context, v, remote):
-                    continue
-                delta = store.update_views(v['id'], int(remote['statistics'].get('viewCount', 0)))
-                if delta:
-                    try:
-                        await context.bot.send_message(v['user_id'], f'Новый порог просмотров! Предварительно начислено {money(delta)} за ролик https://youtube.com/shorts/{v["id"]}. Выплата после проверки менеджером.')
-                    except Exception:
-                        log.warning('Could not deliver threshold notification to user %s', v['user_id'])
-        await asyncio.to_thread(sheets.sync, store_snapshot())
+                found={v['id']:v for v in items}
+                for v in batch:
+                    remote=found.get(v['id'])
+                    if not remote or remote['status'].get('privacyStatus')!='public':
+                        failed=True;mark_unavailable(v);continue
+                    src=store.one('SELECT * FROM video_sources WHERE video_id=?',(v['id'],))
+                    if src and src['platform']!='youtube' and remote.get('account_id')!=src['account_id']:
+                        failed=True;mark_unavailable(v);continue
+                    if platform!='youtube' and int(remote['statistics']['viewCount'])<v['views']:
+                        failed=True;mark_unavailable(v);continue
+                    if not await check_video_link(context,v,remote):continue
+                    delta=store.update_views(v['id'],int(remote['statistics']['viewCount']))
+                    if v['final']:store.run('UPDATE videos SET checked=? WHERE id=?',(iso(),v['id']))
+                    if delta:
+                        try:await context.bot.send_message(v['user_id'],f'Новый порог просмотров! Предварительно начислено {money(delta)} за ролик {stored_url(store,v)}. Выплата после проверки менеджером.')
+                        except Exception:log.warning('Could not deliver views notification')
+        await asyncio.to_thread(sheets.sync,store_snapshot())
+        if force and failed:raise ValueError('Часть роликов не удалось проверить. Выплата заблокирована до успешной проверки статистики.')
+
+def mark_unavailable(video):
+    # A transient provider failure cannot prove deletion or reset earned money.
+    store.run("UPDATE videos SET status='pending',reason=? WHERE id=?",('Статистика недоступна: требуется повторная проверка',video['id']))
+    pending=store.rows("SELECT DISTINCT p.id FROM payouts p JOIN payout_items i ON i.payout_id=p.id JOIN ledger l ON l.id=i.ledger_id WHERE p.status='review' AND l.source='views' AND substr(l.external_id,1,length(?)+1)=?||':'",(video['id'],video['id']))
+    for payout in pending:store.cancel_payout(payout['id'],0)
+
 
 async def check_video_link(context, video, remote):
+    source=store.one('SELECT * FROM video_sources WHERE video_id=?',(video['id'],))
+    if source and source['platform']!='youtube' and remote.get('account_id')!=source['account_id']:
+        raise ValueError('Не совпадает аккаунт публикации. Проверьте ролик вручную.')
     previous = store.one('SELECT * FROM video_link_checks WHERE video_id=?', (video['id'],))
     links = store.partner_links(video['user_id'])
     matched = next((link['link'] for link in links if contains_partner_link(remote['snippet'].get('description',''),link['link'])), '')
@@ -501,7 +578,7 @@ async def check_video_link(context, video, remote):
     valid = contains_partner_link(remote['snippet'].get('description', ''), expected)
     changed = store.record_link_check(video['id'], expected, valid)
     if changed and (not valid or (previous and not previous['valid'])):
-        url = 'https://youtube.com/shorts/' + video['id']
+        url = stored_url(store,video)
         if valid:
             message = '✅ Партнёрская ссылка снова найдена в описании видео. Ролик ожидает повторной проверки менеджером.\n' + url
         else:

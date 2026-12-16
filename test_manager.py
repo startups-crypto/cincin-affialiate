@@ -115,7 +115,7 @@ class PanelTests(IsolatedAsyncioTestCase):
 
     async def test_approve_button_checks_link_before_approval(self):
         self.s.run("INSERT INTO videos(id,user_id,status,published,title) VALUES('abcdefghijk',1,'pending',?,'Video')",(iso(AT-timedelta(days=15)),))
-        self.r.youtube.videos.return_value=[{'status':{'privacyStatus':'public'}}]
+        self.r.fetch_videos=AsyncMock(return_value=[{'status':{'privacyStatus':'public'}}])
         await self.panel.handle_callback(self.update('mgr:approve:abcdefghijk'),self.context)
         self.r.check_video_link.assert_awaited()
         self.assertEqual(self.s.one('SELECT status FROM videos')['status'],'approved')

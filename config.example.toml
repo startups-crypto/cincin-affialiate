@@ -56,3 +56,15 @@ directory = ""
 [support]
 # Telegram-аккаунт для обращения в поддержку (без @).
 username = "cincinpartners_support"
+
+[apify]
+enabled = false
+api_token = ""
+tiktok_actor = "clockworks/tiktok-scraper"
+instagram_actor = "apify/instagram-reel-scraper"
+instagram_profile_actor = "apify/instagram-profile-scraper"
+# Раз в сутки. Первичная подача и проверка перед выплатой — дополнительно.
+interval_seconds = 86400
+# Незавершённые запуски резервируют максимум, завершённые — фактическую стоимость.
+max_run_usd = 0.50
+max_daily_usd = 1.0

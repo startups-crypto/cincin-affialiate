@@ -83,6 +83,10 @@ class Store:
         CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,name TEXT,joined TEXT,accepted INTEGER DEFAULT 0,role TEXT DEFAULT 'author',blocked INTEGER DEFAULT 0,wallet TEXT DEFAULT '',code TEXT,affiliate_id INTEGER,tracking_link TEXT);
         CREATE TABLE IF NOT EXISTS affiliate_links(user_id INTEGER,campaign_id INTEGER,link TEXT,PRIMARY KEY(user_id,campaign_id));
         CREATE TABLE IF NOT EXISTS video_campaigns(video_id TEXT PRIMARY KEY,campaign_id INTEGER);
+        CREATE TABLE IF NOT EXISTS social_accounts(id TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),platform TEXT,remote_id TEXT,username TEXT,title TEXT,url TEXT,UNIQUE(platform,remote_id));
+        CREATE TABLE IF NOT EXISTS video_sources(video_id TEXT PRIMARY KEY,platform TEXT,url TEXT,account_id TEXT);
+        CREATE TABLE IF NOT EXISTS social_runs(cache_key TEXT PRIMARY KEY,run_id TEXT,actor TEXT,status TEXT,result TEXT,updated TEXT,spend_id INTEGER);
+        CREATE TABLE IF NOT EXISTS social_spend(day TEXT,reserved REAL);
         CREATE TABLE IF NOT EXISTS channels(id TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),title TEXT);
         CREATE TABLE IF NOT EXISTS videos(id TEXT PRIMARY KEY,user_id INTEGER REFERENCES users(id),title TEXT,published TEXT,deadline TEXT,views INTEGER DEFAULT 0,checked TEXT,status TEXT DEFAULT 'pending',reason TEXT DEFAULT '',earned INTEGER DEFAULT 0,final INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY,user_id INTEGER,source TEXT,external_id TEXT,amount INTEGER,created TEXT,UNIQUE(source,external_id));

@@ -7,6 +7,7 @@ from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Inl
 from telegram.error import BadRequest
 from core import now, iso, MSK, cutoff, has_partner_link
 from settings import settings
+from social import stored_url
 
 PAGE_SIZE = 8
 
@@ -124,7 +125,7 @@ class ManagerPanel:
             await self.author(update,context,uid,'У автора нет роликов. CPA и оборот проверяются по данным партнёрской программы.');return
         index=max(0,min(index,len(videos)-1));v=videos[index]
         state={'pending':'ожидает проверки','approved':'одобрен','rejected':'отклонён'}[v['status']]
-        lines=[f'<b>🔎 Проверка автора {uid}</b>',f'Ролик {index+1} из {len(videos)}',escape(v['title']),f'https://youtube.com/shorts/{v["id"]}',f'Просмотры: {v["views"]:,}',f'Начислено: {self.r.money(v["earned"])}',f'Статус: {state}',escape(v['reason']), '', 'Проверьте баннер на протяжении всего ролика и соответствие контента правилам. Наличие ссылки дополнительно проверит бот.']
+        lines=[f'<b>🔎 Проверка автора {uid}</b>',f'Ролик {index+1} из {len(videos)}',escape(v['title']),f'{stored_url(self.s,v)}',f'Просмотры: {v["views"]:,}',f'Начислено: {self.r.money(v["earned"])}',f'Статус: {state}',escape(v['reason']), '', 'Проверьте баннер на протяжении всего ролика и соответствие контента правилам. Наличие ссылки дополнительно проверит бот.']
         rows=[]
         if v['status']!='rejected':rows.append([Button('✅ Одобрить',callback_data=f'mgr:approve:{v["id"]}'),Button('❌ Отклонить',callback_data=f'mgr:reject:{v["id"]}')])
         nav=[]
@@ -194,18 +195,18 @@ class ManagerPanel:
                 context.user_data['state']=('manager_reject',v['id'])
                 await self.show(update,'❌ Напишите причину отказа. Автор получит её в боте с указанием ролика.',[[Button('❌ Отмена',callback_data=f'mgr:author:{v["user_id"]}')]])
             else:
-                remote=await asyncio.to_thread(self.r.youtube.videos,[v['id']])
+                remote=await self.r.fetch_videos([v],fresh=True)
                 if not remote or remote[0]['status'].get('privacyStatus')!='public':raise ValueError('Видео недоступно. Одобрить его нельзя.')
                 if not await self.r.check_video_link(context,v,remote[0]):raise ValueError('В описании нет партнёрской ссылки автора.')
                 self.s.run("UPDATE videos SET status='approved',reason='' WHERE id=?",(v['id'],));self.s.audit(actor,'approve',v['id'])
-                if v['status']!='approved':await self.notify(context,v['user_id'],'✅ Менеджер одобрил ролик: https://youtube.com/shorts/'+v['id'])
+                if v['status']!='approved':await self.notify(context,v['user_id'],'✅ Менеджер одобрил ролик: '+stored_url(self.s,v))
                 await self.review(update,context,v['user_id'],0)
         elif action=='prepare':
             uid=int(args[1]);self.s.claim_review(uid,actor)
             await self.r.sync_partner(context,required=True)
             if self.r.refresh_lock.locked():
                 async with self.r.refresh_lock:pass
-            await self.r.refresh(context)
+            await self.r.refresh(context,force=True,user_id=uid)
             info=self.s.payout_overview(uid)
             if info['prepared']:await self.payout(update,context,info['prepared']['id']);return
             if info['pending_videos']:
@@ -289,7 +290,7 @@ class ManagerPanel:
             v=self.s.one('SELECT * FROM videos WHERE id=?',(state[1],));self.s.claim_review(v['user_id'],actor)
             if not 5<=len(body)<=1000:raise ValueError('Причина отказа должна содержать от 5 до 1000 символов.')
             self.s.reject(v['id'],body,actor);context.user_data.pop('state',None)
-            await self.notify(context,v['user_id'],f'❌ Отказ по ролику https://youtube.com/shorts/{v["id"]}\nПричина: {body}\nНевыплаченное вознаграждение за ролик отменено.')
+            await self.notify(context,v['user_id'],f'❌ Отказ по ролику {stored_url(self.s,v)}\nПричина: {body}\nНевыплаченное вознаграждение за ролик отменено.')
             await self.review(update,context,v['user_id'],0)
         elif kind=='manager_hash':
             if not re.fullmatch('[a-fA-F0-9]{64}',body):raise ValueError('Хэш TRON должен содержать 64 шестнадцатеричных символа. Отправьте его повторно.')

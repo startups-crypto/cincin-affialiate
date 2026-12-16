@@ -1,0 +1,100 @@
+import importlib
+import tempfile
+import unittest
+from datetime import timedelta
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock,Mock,patch
+from dataclasses import replace
+import settings,core,services,account_flow
+from core import Store,iso,now
+from test_social import tt,ig
+from social import normalize_video,account_key,SocialUnavailable
+
+class SocialIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.folder=tempfile.TemporaryDirectory()
+        cfg=replace(settings.Settings(),config_supplied=True,telegram_token='123:fake',owner_ids=(999,),youtube_api_key='fake',google_spreadsheet_id='fake',google_service_account={'client_email':'fake','private_key':'fake','project_id':'fake'},storage_directory=cls.folder.name,apify_enabled=True,apify_token='fake')
+        with patch.object(settings,'settings',cfg),patch.object(core,'settings',cfg),patch.object(services,'Sheets',return_value=Mock()):
+            cls.bot=importlib.import_module('bot')
+        cls.cfg=cfg
+    @classmethod
+    def tearDownClass(cls):
+        cls.bot.store.db.close();cls.folder.cleanup()
+    def setUp(self):
+        self.s=Store(':memory:');self.addCleanup(self.s.db.close)
+        self.s.user(1);self.s.run('UPDATE users SET joined=?,accepted=1 WHERE id=1',(iso(now()-timedelta(days=1)),))
+        self.s.save_partner_link(1,338,'https://partner.test/a')
+        self.patches=[patch.object(self.bot,'store',self.s),patch.object(self.bot,'account_flow',account_flow.AccountFlow(self.s)),patch.object(self.bot,'apify',NS(videos=AsyncMock())),patch.object(self.bot,'sheets',NS(sync=Mock())),patch.object(self.bot,'store_snapshot',return_value=self.s),patch.object(self.bot,'settings',self.cfg)]
+        for p in self.patches:p.start();self.addCleanup(p.stop)
+        self.account={'id':account_key('tiktok','123'),'platform':'tiktok','title':'creator'}
+        self.s.run('INSERT INTO social_accounts VALUES(?,?,?,?,?,?,?)',(self.account['id'],1,'tiktok','123','creator','creator','https://www.tiktok.com/@creator'))
+        data=tt();data['createTimeISO']=iso(now()-timedelta(hours=1))
+        self.remote=normalize_video('tiktok',data)
+        self.bot.apify.videos.return_value=[self.remote]
+        self.context=NS(bot=NS(send_message=AsyncMock()))
+    async def add(self):return await self.bot.add_social_video(1,tt()['webVideoUrl'],self.account)
+    async def test_submission_credits_per_video_and_saves_platform(self):
+        await self.add();self.assertEqual(self.s.balance(1),1000)
+        self.assertEqual(self.s.one('SELECT platform FROM video_sources')['platform'],'tiktok')
+        self.assertIn('tiktok.com',self.bot.stored_url(self.s,self.s.one('SELECT * FROM videos')))
+        with self.assertRaises(ValueError):await self.add()
+    async def test_wrong_owner_and_missing_link_not_added(self):
+        self.remote['account_id']='someone-else'
+        with self.assertRaises(ValueError):await self.add()
+        self.remote['account_id']=self.account['id'];self.remote['snippet']['description']='no link'
+        with self.assertRaises(ValueError):await self.add()
+        self.assertIsNone(self.s.one('SELECT * FROM videos'))
+    async def test_old_publication_not_accepted(self):
+        self.remote['snippet']['publishedAt']=iso(now()-timedelta(hours=25))
+        with self.assertRaises(ValueError):await self.add()
+    async def test_provider_failure_preserves_balance_and_blocks_payout_refresh(self):
+        await self.add();before=self.s.balance(1)
+        self.bot.apify.videos.side_effect=SocialUnavailable('offline')
+        with self.assertRaises(ValueError):await self.bot.refresh(self.context,force=True,user_id=1)
+        self.assertEqual(self.s.balance(1),before)
+        self.assertEqual(self.s.one('SELECT views FROM videos')['views'],250000)
+        self.assertEqual(self.s.one('SELECT status FROM videos')['status'],'pending')
+    async def test_missing_link_suspends_and_no_more_views_credited(self):
+        await self.add();self.remote['snippet']['description']='removed'
+        self.remote['statistics']['viewCount']=400000
+        await self.bot.refresh(self.context,force=True,user_id=1)
+        self.assertEqual(self.s.one('SELECT views FROM videos')['views'],250000)
+        self.assertEqual(self.s.one('SELECT valid FROM video_link_checks')['valid'],0)
+    async def test_daily_interval_skips_paid_api_calls(self):
+        await self.add();self.bot.apify.videos.reset_mock()
+        await self.bot.refresh(self.context)
+        self.bot.apify.videos.assert_not_awaited()
+    async def test_different_accounts_cannot_pass_manager_link_check(self):
+        await self.add();self.remote['account_id']='other'
+        with self.assertRaises(ValueError):await self.bot.check_video_link(self.context,self.s.one('SELECT * FROM videos'),self.remote)
+    async def test_60_day_freeze_excludes_current_counter(self):
+        await self.add();self.s.run('UPDATE videos SET deadline=?',(iso(now()-timedelta(seconds=1)),))
+        self.remote['statistics']['viewCount']=9999999
+        await self.bot.refresh(self.context,force=True,user_id=1)
+        v=self.s.one('SELECT * FROM videos');self.assertEqual(v['views'],250000);self.assertEqual(v['final'],1)
+
+    async def test_provider_outage_cancels_prepared_transfer_without_erasing_earnings(self):
+        await self.add()
+        pid=self.s.run("INSERT INTO payouts(user_id,amount,wallet,created,manager_id) VALUES(1,1000,'wallet',?,10)",(iso(),)).lastrowid
+        for row in self.s.rows("SELECT id FROM ledger WHERE source='views'"):
+            self.s.run('INSERT INTO payout_items VALUES(?,?)',(pid,row['id']))
+        self.bot.apify.videos.side_effect=SocialUnavailable('offline')
+        with self.assertRaises(ValueError):await self.bot.refresh(self.context,force=True,user_id=1)
+        self.assertEqual(self.s.one('SELECT status FROM payouts WHERE id=?',(pid,))['status'],'cancelled')
+        self.assertEqual(self.s.balance(1),1000)
+        with self.assertRaises(ValueError):self.s.pay(pid,'a'*64,10)
+
+class MigrationTests(unittest.TestCase):
+    def test_existing_users_videos_balance_and_consent_survive_schema_extension(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'old.sqlite3';s=Store(path)
+            s.user(42,'Existing author');s.accept_terms(42)
+            s.run("INSERT INTO videos(id,user_id,title,published,deadline) VALUES('abcdefghijk',42,'Old video',?,?)",(iso(),iso(now()+timedelta(days=60))))
+            s.run("INSERT INTO ledger(user_id,source,external_id,amount,created) VALUES(42,'cpa','old-event',1000,?)",(iso(),))
+            for table in ('social_runs','social_accounts','social_spend','video_sources'):s.run('DROP TABLE '+table)
+            s.db.close();new=Store(path)
+            self.assertTrue(new.user(42)['accepted']);self.assertEqual(new.balance(42),1000)
+            self.assertEqual(new.one('SELECT title FROM videos')['title'],'Old video')
+            self.assertEqual(new.rows('SELECT * FROM social_accounts'),[]);new.db.close()

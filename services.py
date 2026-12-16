@@ -6,6 +6,7 @@ from google.auth.transport.requests import AuthorizedSession
 from core import ROOT, iso, now, video_id, income_breakdown, linked_authors, has_partner_link
 from terms import CARD_REWARD, CAMPAIGN_TITLE, RULES
 from settings import settings
+from social import stored_url, PLATFORMS
 
 class RemoteError(ValueError):
     pass
@@ -84,11 +85,16 @@ class Sheets:
             income = income_breakdown(store, u['id'])
             overview.append([str(u['id']), u['name'], u['role'], u['wallet'], store.balance(u['id']) / 100, bool(u['blocked']), iso()] + [income[s]['balance']/100 for s in ('views','cpa','turnover')] + [income[s]['earned']/100 for s in ('views','cpa','turnover')])
             rows = [['Видео', 'Название', 'Публикация UTC', 'Конец 60 дней UTC', 'Просмотры', 'Начислено USD', 'Проверка', 'Причина отказа', 'Обновлено UTC', 'Учёт завершён', 'Партнёрская ссылка']]
-            for v in store.rows('SELECT * FROM videos WHERE user_id=? ORDER BY published', (u['id'],)):
+            for v in store.rows('SELECT * FROM videos WHERE user_id=? ORDER BY published,id', (u['id'],)):
                 checks = store.rows('SELECT valid FROM video_link_checks WHERE video_id=?', (v['id'],))
                 link_status = ('Найдена' if checks[0]['valid'] else 'Не найдена') if checks else 'Не проверена'
-                rows.append(['https://youtube.com/shorts/' + v['id'], v['title'], v['published'], v['deadline'], v['views'], v['earned']/100, v['status'], v['reason'], v['checked'], bool(v['final']), link_status])
+                rows.append([stored_url(store,v), v['title'], v['published'], v['deadline'], v['views'], v['earned']/100, v['status'], v['reason'], v['checked'], bool(v['final']), link_status])
             values.append({'range': f"'Автор {u['id']}'!A1", 'values': rows})
+            platforms=[['Площадка','Аккаунт','Ссылка на аккаунт']]
+            for video in store.rows('SELECT * FROM videos WHERE user_id=? ORDER BY published,id',(u['id'],)):
+                source=store.rows("SELECT s.platform,COALESCE(a.title,c.title,'') title,COALESCE(a.url,'https://youtube.com/channel/'||c.id,'') url FROM video_sources s LEFT JOIN social_accounts a ON a.id=s.account_id LEFT JOIN channels c ON c.id=s.account_id AND s.platform='youtube' WHERE s.video_id=?",(video['id'],))
+                platforms.append([PLATFORMS[source[0]['platform']],source[0]['title'] or '',source[0]['url'] or ''] if source else [PLATFORMS['youtube'],'',''])
+            values.append({'range':f"'Автор {u['id']}'!R1",'values':platforms})
             summary = [['Источник дохода', 'Начислено USD', 'Выплачено USD', 'Остаток USD']]
             for source, label in [('views','Просмотры'),('cpa','Оформление карт'),('turnover','Оборот по картам — 0,1%')]:
                 r = income[source]
@@ -104,7 +110,7 @@ class Sheets:
             ['CPA', '$10 за подтверждённое оформление карты'],
             ['Процент от оборота', '0,1% от оборота по всем доступным операциям карт, открытых по партнёрской ссылке автора'],
             ['Суммирование', 'CPA + процент от оборота + одобренные просмотры'],
-            ['Просмотры', '$5 за каждый полный блок 100 000 просмотров отдельного Shorts; для каждого видео свой период 60 дней с публикации'],
+            ['Просмотры', '$5 за каждый полный блок 100 000 просмотров отдельного ролика Shorts, TikTok или Reels; для каждого видео свой период 60 дней с публикации'],
             ['Период 60 дней', 'Применяется только к просмотрам. Не удаляйте ролик, баннер и ссылку до окончания 60 дней.'],
             ['Выплаты', 'С 5-го по 10-е число каждого месяца за предыдущий месяц, от $20 суммарно'],
             ['Перевод', 'USDT TRC20'],

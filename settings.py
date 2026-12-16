@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import os
+import math
 import tomllib
 
 ROOT = Path(__file__).resolve().parent
@@ -25,6 +26,14 @@ class Settings:
     partner_interval: int = 60
     config_supplied: bool = field(default=False, repr=False)
     storage_directory: str = ''
+    apify_enabled: bool = False
+    apify_token: str = field(default='', repr=False)
+    apify_tiktok_actor: str = 'clockworks/tiktok-scraper'
+    apify_instagram_actor: str = 'apify/instagram-reel-scraper'
+    apify_instagram_profile_actor: str = 'apify/instagram-profile-scraper'
+    social_interval: int = 86400
+    apify_run_cap: float = 0.50
+    apify_daily_cap: float = 1.0
     support_username: str = 'cincinpartners_support'
 
     @property
@@ -62,6 +71,10 @@ class Settings:
             if not self.tracknow_api_key:missing.append('tracknow.api_key')
             if not self.active_campaign_ids:missing.append('tracknow.exchange_campaign_id / tracknow.cards_campaign_id')
         if missing:raise ValueError('Заполните поля config.toml: '+', '.join(missing))
+        if self.apify_enabled and not self.apify_token:raise ValueError('Заполните apify.api_token.')
+        if not all(math.isfinite(v) for v in (self.apify_run_cap,self.apify_daily_cap)):raise ValueError('Лимиты Apify должны быть конечными числами.')
+        if self.social_interval<300 or self.apify_run_cap<0.50 or self.apify_daily_cap<self.apify_run_cap:
+            raise ValueError('Проверьте интервалы и лимиты Apify.')
         if self.views_interval<30 or self.partner_interval<30:
             raise ValueError('Интервалы обновления в config.toml должны быть не меньше 30 секунд.')
 
@@ -87,6 +100,14 @@ def load_settings(path=CONFIG_PATH):
                         tracknow_base_url=partner.get('base_url','https://apiv2.tracknow.io/api/v2').rstrip('/'),
                         views_interval=int(polling.get('youtube_seconds',900)),partner_interval=int(polling.get('tracknow_seconds',60)),
                         config_supplied=True,storage_directory=data.get('storage',{}).get('directory',''),
+                        apify_enabled=data.get('apify',{}).get('enabled',False),
+                        apify_token=data.get('apify',{}).get('api_token',''),
+                        apify_tiktok_actor=data.get('apify',{}).get('tiktok_actor','clockworks/tiktok-scraper'),
+                        apify_instagram_actor=data.get('apify',{}).get('instagram_actor','apify/instagram-reel-scraper'),
+                        apify_instagram_profile_actor=data.get('apify',{}).get('instagram_profile_actor','apify/instagram-profile-scraper'),
+                        social_interval=int(data.get('apify',{}).get('interval_seconds',86400)),
+                        apify_run_cap=float(data.get('apify',{}).get('max_run_usd',0.50)),
+                        apify_daily_cap=float(data.get('apify',{}).get('max_daily_usd',1.0)),
                         support_username=('cincinpartners_support' if data.get('support',{}).get('username','').lstrip('@').lower() in ('','cincinb2b') else data['support']['username'].lstrip('@')))
     except (tomllib.TOMLDecodeError,ValueError,TypeError,AttributeError):
         raise ValueError('Неверный формат CONFIG_TOML или config.toml. Сверьте содержимое с config.example.toml.') from None
