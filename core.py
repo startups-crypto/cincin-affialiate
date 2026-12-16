@@ -142,6 +142,15 @@ class Store:
         paid = self.one("SELECT COALESCE(SUM(amount),0) n FROM payouts WHERE user_id=? AND status='paid'", (uid,))['n']
         return earned - paid
 
+    def restore_consent(self, uid, at):
+        with self.db:
+            changed = self.db.execute(
+                'UPDATE users SET accepted=1,accepted_at=?,joined=? WHERE id=? AND accepted=0',
+                (iso(at), iso(at), uid))
+            if changed.rowcount:
+                self.db.execute('INSERT INTO audit(actor,action,detail,at) VALUES(?,?,?,?)',
+                                (uid, 'restore_rules', 'v1', iso()))
+
     def accept_terms(self, uid, at=None):
         at=iso(at)
         with self.db:

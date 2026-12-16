@@ -11,6 +11,7 @@ from core import Store, ROOT, now, iso, video_id, MSK, contains_partner_link
 from services import YouTube, Sheets, RemoteError, Tracknow
 from terms import CARD_REWARD, RULES, WELCOME
 from terms_flow import TermsFlow
+from consent_backup import ConsentBackup, ConsentSheet
 from income_format import format_source, format_partner_report
 from settings import settings
 from partner_program import PartnerProgram
@@ -24,6 +25,8 @@ settings.validate()
 store = Store()
 youtube = YouTube()
 sheets = Sheets()
+# Independent HTTP session so a large report cannot delay the receipt queue.
+consents = ConsentBackup(ConsentSheet(Sheets(), settings))
 tracknow = Tracknow()
 campaign_id = settings.tracknow_campaign_id
 partner_program = PartnerProgram(store,tracknow,settings)
@@ -52,11 +55,20 @@ def menu(uid):
         rows.append(['🛠 Панель менеджера'])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
+def current_user(update):
+    person = update.effective_user
+    user = store.user(person.id, person.full_name, person.username or '')
+    return consents.restore(store, user)
+
+
 async def start(update, context):
     context.user_data.pop('state',None)
-    u = store.user(update.effective_user.id, update.effective_user.full_name, update.effective_user.username or '')
+    u = current_user(update)
     if staff(u['id']):
         await manager_panel.home(update, context)
+        return
+    if not u['accepted'] and consents.read_failed:
+        await update.message.reply_text('Не удалось проверить, принимали ли вы условия. Повторите /start через минуту. Если вы впервые в боте, откройте условия командой /terms.')
         return
     if not u['accepted']:
         await update.message.reply_text(WELCOME, parse_mode='HTML')
@@ -66,7 +78,7 @@ async def start(update, context):
 
 async def show_rules(update, context):
     context.user_data.pop('state',None)
-    u=store.user(update.effective_user.id,update.effective_user.full_name,update.effective_user.username or '')
+    u = current_user(update)
     await terms_flow.begin(update.effective_message, context, u['id'])
 
 async def identify(update, context):
@@ -96,7 +108,7 @@ async def callback(update, context):
     q = update.callback_query
     await q.answer()
     uid = update.effective_user.id
-    u = store.user(uid, update.effective_user.full_name, update.effective_user.username or '')
+    u = current_user(update)
     if q.data.startswith('mgr:'):
         if staff(uid) and q.data.split(':')[1] in ('approve','prepare'):
             await background_checks.launch(uid,context.application,q.message,lambda:manager_panel.handle_callback(update,context))
@@ -104,6 +116,9 @@ async def callback(update, context):
             await manager_panel.handle_callback(update, context)
         return
     if q.data.startswith('terms:'):
+        if u['accepted']:
+            await q.message.reply_text('✅ Условия уже приняты.', reply_markup=menu(uid))
+            return
         await terms_flow.next(update, context)
         return
     if q.data.startswith('accounts:'):
@@ -124,7 +139,10 @@ async def callback(update, context):
     elif q.data == 'accept':
         terms_flow.require_complete(context, uid)
         first=store.accept_terms(uid)
+        context.user_data.pop('terms_page', None)
         if first:
+            consents.queue(store.user(uid))
+            context.application.create_task(consents.sync(store))
             await q.edit_message_reply_markup(reply_markup=None)
         await q.message.reply_text('✅ Условия приняты. Начните с подключения канала.' if first else '✅ Вы уже приняли условия. Выберите действие в меню.',reply_markup=menu(uid))
     elif q.data.startswith('income:') and u['accepted']:
@@ -201,7 +219,7 @@ async def add_video(uid, text, channel_id=None):
 
 async def text(update, context):
     uid = update.effective_user.id
-    u = store.user(uid, update.effective_user.full_name, update.effective_user.username or '')
+    u = current_user(update)
     message = update.message.text.strip()
     if message in ('💬 Поддержка','✉️ Менеджер'):
         await support(update,context)
@@ -640,12 +658,22 @@ async def errors(update, context):
     if update and update.effective_message:
         await update.effective_message.reply_text(text)
 
+def storage_status():
+    if os.environ.get('RAILWAY_VOLUME_MOUNT_PATH'):
+        return 'Railway Volume, ' + str(settings.database_path)
+    if os.environ.get('RAILWAY_SERVICE_ID') or os.environ.get('RAILWAY_DEPLOYMENT_ID'):
+        return '⚠️ Railway Volume не обнаружен. База может пропасть при деплое.'
+    return 'локальная SQLite'
+
+
 def diagnostic_status():
     commit=os.environ.get('RAILWAY_GIT_COMMIT_SHA','')[:12] or 'не передана Railway'
     source='CONFIG_TOML' if os.environ.get('CONFIG_TOML') is not None else 'config.toml'
     token_source='APIFY_API_TOKEN' if os.environ.get('APIFY_API_TOKEN') else 'APIFY_TOKEN' if os.environ.get('APIFY_TOKEN') else '[apify] в '+source
     return ('Диагностика apify-config-v3-background\n'
             'Ревизия: '+commit+'\n'
+            'Хранилище: '+storage_status()+'\n'
+            'Копия согласий: '+consents.status+'\n'
             'Конфигурация: '+source+'\n'
             'Apify включён: '+('да' if settings.apify_enabled else 'нет')+'\n'
             'Токен Apify загружен: '+('да' if bool(settings.apify_token) else 'нет')+'\n'
@@ -659,7 +687,14 @@ async def diagnostics(update,context):
         await update.effective_message.reply_text('Диагностика доступна администратору.');return
     await update.effective_message.reply_text(diagnostic_status())
 
+async def sync_consents(context):
+    await consents.sync(store)
+
+
 async def initialized(app):
+    log.info('Storage: %s', storage_status())
+    await sync_consents(None)
+    app.job_queue.run_repeating(sync_consents, interval=60, first=60, job_kwargs={'max_instances': 1})
     await app.bot.set_my_commands([('start','Главное меню'),('id','Мой Telegram ID'),('support','Связаться с поддержкой'),('terms','Условия пользования'),('cancel','Отменить действие'),('admin','Панель менеджера')])
     app.job_queue.run_repeating(refresh, interval=settings.views_interval, first=15, job_kwargs={'max_instances': 1})
     app.job_queue.run_repeating(sync_partner, interval=settings.partner_interval, first=3, job_kwargs={'max_instances': 1})
