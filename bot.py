@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import logging
 import re
 import sqlite3
+import os
 import requests
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
@@ -613,10 +614,30 @@ async def errors(update, context):
     if update and update.effective_message:
         await update.effective_message.reply_text(text)
 
+def diagnostic_status():
+    commit=os.environ.get('RAILWAY_GIT_COMMIT_SHA','')[:12] or 'не передана Railway'
+    source='CONFIG_TOML' if os.environ.get('CONFIG_TOML') is not None else 'config.toml'
+    token_source='APIFY_API_TOKEN' if os.environ.get('APIFY_API_TOKEN') else 'APIFY_TOKEN' if os.environ.get('APIFY_TOKEN') else '[apify] в '+source
+    return ('Диагностика apify-config-v2\n'
+            'Ревизия: '+commit+'\n'
+            'Конфигурация: '+source+'\n'
+            'Apify включён: '+('да' if settings.apify_enabled else 'нет')+'\n'
+            'Токен Apify загружен: '+('да' if bool(settings.apify_token) else 'нет')+'\n'
+            'Источник токена: '+token_source+'\n'
+            'TikTok/Reels доступны в меню: '+('да' if apify.enabled else 'нет'))
+
+async def diagnostics(update,context):
+    uid=update.effective_user.id
+    store.user(uid,update.effective_user.full_name,update.effective_user.username or '')
+    if not staff(uid):
+        await update.effective_message.reply_text('Диагностика доступна администратору.');return
+    await update.effective_message.reply_text(diagnostic_status())
+
 async def initialized(app):
     await app.bot.set_my_commands([('start','Главное меню'),('id','Мой Telegram ID'),('support','Связаться с поддержкой'),('terms','Условия пользования'),('cancel','Отменить действие'),('admin','Панель менеджера')])
     app.job_queue.run_repeating(refresh, interval=settings.views_interval, first=15, job_kwargs={'max_instances': 1})
     app.job_queue.run_repeating(sync_partner, interval=settings.partner_interval, first=3, job_kwargs={'max_instances': 1})
+    log.info('apify-config-v2: enabled=%s token_present=%s',settings.apify_enabled,bool(settings.apify_token))
     log.info('Local bot started; views interval %s seconds', settings.views_interval)
     log.info('User database directory: %s', settings.data_dir)
 
@@ -627,7 +648,7 @@ def main():
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: raise SystemExit('Бот уже запущен.')
     app = Application.builder().token(settings.telegram_token).post_init(initialized).build()
-    for cmd, fn in [('start',start),('id',identify),('terms',show_rules),('admin',admin),('authors',authors),('review',review),('cancel',cancel),('support',support)]:
+    for cmd, fn in [('start',start),('id',identify),('terms',show_rules),('admin',admin),('authors',authors),('review',review),('cancel',cancel),('support',support),('diagnostics',diagnostics)]:
         app.add_handler(CommandHandler(cmd, fn))
     for cmd in ['manager','unmanager','block','unblock','reply','prepare','paid','payouts','cancelpay','sync','bindaffiliate']:
         app.add_handler(CommandHandler(cmd, staff_command))

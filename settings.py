@@ -78,6 +78,20 @@ class Settings:
         if self.views_interval<30 or self.partner_interval<30:
             raise ValueError('Интервалы обновления в config.toml должны быть не меньше 30 секунд.')
 
+def apify_access(data):
+    section=data.get('apify',{})
+    env_token=(os.environ.get('APIFY_API_TOKEN') or os.environ.get('APIFY_TOKEN') or '').strip()
+    token=env_token or str(section.get('api_token') or section.get('api_key') or section.get('token') or '').strip()
+    flag=os.environ.get('APIFY_ENABLED')
+    if flag is not None:
+        if flag.strip().lower() not in ('true','false','1','0','yes','no'):
+            raise ValueError('APIFY_ENABLED должен быть true или false.')
+        enabled=flag.strip().lower() in ('true','1','yes')
+    else:
+        enabled=True if env_token else section.get('enabled',bool(token))
+    if not isinstance(enabled,bool):raise ValueError('apify.enabled должен быть true или false без кавычек.')
+    return enabled,token
+
 def load_settings(path=CONFIG_PATH):
     path=Path(path)
     source=os.environ.get('CONFIG_TOML') if path==CONFIG_PATH else None
@@ -86,6 +100,7 @@ def load_settings(path=CONFIG_PATH):
         source=path.read_text()
     try:
         data=tomllib.loads(source.lstrip('\ufeff'))
+        apify_enabled,apify_token=apify_access(data)
         telegram=data.get('telegram',{});youtube=data.get('youtube',{})
         google=data.get('google_sheets',{});partner=data.get('tracknow',{});polling=data.get('polling',{})
         account={'type':'service_account','token_uri':'https://oauth2.googleapis.com/token','universe_domain':'googleapis.com',**google.get('service_account',{})}
@@ -100,8 +115,8 @@ def load_settings(path=CONFIG_PATH):
                         tracknow_base_url=partner.get('base_url','https://apiv2.tracknow.io/api/v2').rstrip('/'),
                         views_interval=int(polling.get('youtube_seconds',900)),partner_interval=int(polling.get('tracknow_seconds',60)),
                         config_supplied=True,storage_directory=data.get('storage',{}).get('directory',''),
-                        apify_enabled=data.get('apify',{}).get('enabled',False),
-                        apify_token=data.get('apify',{}).get('api_token',''),
+                        apify_enabled=apify_enabled,
+                        apify_token=apify_token,
                         apify_tiktok_actor=data.get('apify',{}).get('tiktok_actor','clockworks/tiktok-scraper'),
                         apify_instagram_actor=data.get('apify',{}).get('instagram_actor','apify/instagram-reel-scraper'),
                         apify_instagram_profile_actor=data.get('apify',{}).get('instagram_profile_actor','apify/instagram-profile-scraper'),
