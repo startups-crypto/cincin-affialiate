@@ -3,7 +3,7 @@ import asyncio
 from contextlib import ExitStack
 import hashlib
 from pathlib import Path
-from telegram import InputMediaDocument
+from telegram import InputFile, InputMediaDocument
 from telegram.error import BadRequest
 
 class MaterialKit:
@@ -24,35 +24,36 @@ class MaterialKit:
         return await self.send(bot,uid,'all')
 
     async def send(self, bot, uid, direction):
-        catalog={'cards':('CinCin Cards','пополнение рублями РФ через СБП'),
-                 'exchange':('CinCin Exchange','пополнение криптовалютой')}
+        catalog = {
+            'cards': ('CinCin Cards', 'пополнение рублями РФ через СБП', ('CinCin_3.mov', 'cincin1.mov')),
+            'exchange': ('CinCin Exchange', 'пополнение криптовалютой', ('banner.mp4', 'card.mp4')),
+        }
         if direction not in (*catalog,'all'):raise ValueError('Неизвестное направление материалов.')
         async with self.lock:
-            if direction=='all':
-                assets=[self.root/'assets/cards/banner.mp4',self.root/'assets/exchange/banner.mp4',self.root/'assets/cards/card.mp4']
-                captions=[
-                    '🎬 Баннер CinCin Cards — пополнение рублями РФ через СБП.\n\nВыберите баннер под своё направление. Он должен присутствовать на протяжении всего ролика, а ваша партнёрская ссылка — в описании.',
-                    '🎬 Баннер CinCin Exchange — пополнение криптовалютой.',
-                    '🎬 Материал о карте CinCin — для обоих направлений.',
-                ]
-            else:
-                brand,description=catalog[direction]
-                assets=[self.root/f'assets/{direction}/banner.mp4',self.root/f'assets/{direction}/card.mp4']
-                captions=[
+            assets, captions = [], []
+            for kind in (catalog if direction == 'all' else (direction,)):
+                brand, description, names = catalog[kind]
+                assets.extend(self.root / 'assets' / kind / name for name in names)
+                captions.extend([
                     f'🎬 Материалы {brand} — {description}.\n\nИспользуйте эти материалы для своих роликов. Баннер должен присутствовать на протяжении всего видео, а ваша партнёрская ссылка — в описании.',
                     f'🎬 Дополнительный материал {brand} — {description}.',
-                ]
+                ])
             keys=[];cached=[]
             for path in assets:
                 if not path.is_file() or path.stat().st_size>50*1024*1024:
                     raise ValueError('Видеоматериалы временно недоступны.')
-                digest=hashlib.sha256(path.read_bytes()).hexdigest()
-                key=f'{self.bot_id}:document:{direction}:{path.name}:{digest}'
+                with path.open('rb') as source:
+                    digest = hashlib.file_digest(source, 'sha256').hexdigest()
+                key=f'{self.bot_id}:document:{path.parent.name}:{path.name}:{digest}'
                 row=self.store.one('SELECT file_id FROM material_files WHERE cache_key=?',(key,))
                 keys.append(key);cached.append(row['file_id'] if row else None)
             with ExitStack() as stack:
-                media=[InputMediaDocument(file_id or stack.enter_context(path.open('rb')),caption=caption,filename=f'CinCin_{path.parent.name}_{path.name}',disable_content_type_detection=True)
-                       for path,file_id,caption in zip(assets,cached,captions)]
+                media = []
+                for path, file_id, caption in zip(assets, cached, captions):
+                    filename = path.name if path.parent.name == 'cards' else f'CinCin_exchange_{path.name}'
+                    document = file_id or InputFile(stack.enter_context(path.open('rb')),
+                                                    filename=filename, attach=True, read_file_handle=False)
+                    media.append(InputMediaDocument(document, caption=caption, disable_content_type_detection=True))
                 try:
                     messages=await bot.send_media_group(chat_id=uid,media=media,write_timeout=120,read_timeout=120)
                 except BadRequest:

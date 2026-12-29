@@ -14,8 +14,8 @@ class MaterialTests(IsolatedAsyncioTestCase):
         self.addCleanup(self.folder.cleanup)
         self.root=Path(self.folder.name)
         directory=self.root/'assets/cards';directory.mkdir(parents=True)
-        (directory/'banner.mp4').write_bytes(b'video-one')
-        (directory/'card.mp4').write_bytes(b'video-two')
+        (directory/'CinCin_3.mov').write_bytes(b'video-one')
+        (directory/'cincin1.mov').write_bytes(b'video-two')
         self.store=Store(':memory:')
         self.kit=MaterialKit(self.store,self.root,'test-bot')
         self.messages=[NS(document=NS(file_id='cached-one')),NS(document=NS(file_id='cached-two'))]
@@ -27,7 +27,8 @@ class MaterialTests(IsolatedAsyncioTestCase):
         self.assertEqual(args['chat_id'],123)
         self.assertEqual(len(args['media']),2)
         self.assertTrue(all(isinstance(v.media,InputFile) for v in args['media']))
-        self.assertIn('СБП',args['media'][0].caption)
+        self.assertEqual([v.media.filename for v in args['media']], ['CinCin_3.mov', 'cincin1.mov'])
+        self.assertTrue(all('СБП' in v.caption for v in args['media']))
         self.assertTrue(all(v.type == 'document' for v in args['media']))
         self.assertTrue(all(v.disable_content_type_detection for v in args['media']))
         self.assertEqual(len(self.store.rows('SELECT * FROM material_files')),2)
@@ -45,7 +46,7 @@ class MaterialTests(IsolatedAsyncioTestCase):
 
     async def test_updated_file_does_not_reuse_old_content(self):
         await self.kit.send_cards(self.bot,123)
-        (self.root/'assets/cards/card.mp4').write_bytes(b'new-video')
+        (self.root/'assets/cards/cincin1.mov').write_bytes(b'new-video')
         await self.kit.send_cards(self.bot,123)
         media=self.bot.send_media_group.call_args.kwargs['media']
         self.assertEqual(media[0].media,'cached-one')
@@ -58,7 +59,7 @@ class MaterialTests(IsolatedAsyncioTestCase):
         self.assertEqual(self.store.rows('SELECT * FROM material_files'),[])
 
     async def test_missing_asset_does_not_send_partial_album(self):
-        (self.root/'assets/cards/card.mp4').unlink()
+        (self.root/'assets/cards/cincin1.mov').unlink()
         with self.assertRaises(ValueError):await self.kit.send_cards(self.bot,123)
         self.bot.send_media_group.assert_not_awaited()
 
@@ -73,6 +74,7 @@ class MaterialTests(IsolatedAsyncioTestCase):
         await self.kit.send_exchange(self.bot,123)
         media=self.bot.send_media_group.call_args.kwargs['media']
         self.assertEqual(len(media),2)
+        self.assertEqual([v.media.filename for v in media], ['CinCin_exchange_banner.mp4', 'CinCin_exchange_card.mp4'])
         self.assertTrue(all('CinCin Exchange' in v.caption for v in media))
         self.assertTrue(all('СБП' not in v.caption for v in media))
 
@@ -88,14 +90,21 @@ class MaterialTests(IsolatedAsyncioTestCase):
             await self.kit.send(self.bot,123,'unknown')
         self.bot.send_media_group.assert_not_awaited()
 
-    async def test_all_materials_are_three_named_documents(self):
+    async def test_all_materials_are_four_named_documents(self):
         self.add_exchange_assets()
-        self.bot.send_media_group.return_value=self.messages+[NS(document=NS(file_id='third'))]
+        self.bot.send_media_group.return_value=self.messages+[NS(document=NS(file_id='third')), NS(document=NS(file_id='fourth'))]
         await self.kit.send_all(self.bot,123)
         media=self.bot.send_media_group.call_args.kwargs['media']
-        self.assertEqual(len(media),3)
+        self.assertEqual(len(media),4)
         self.assertTrue(all(v.type=='document' for v in media))
-        self.assertEqual(len({v.media.filename for v in media}),3)
+        self.assertEqual([v.media.filename for v in media], [
+            'CinCin_3.mov', 'cincin1.mov', 'CinCin_exchange_banner.mp4', 'CinCin_exchange_card.mp4'])
+        self.assertTrue(all('СБП' in v.caption for v in media[:2]))
+        self.assertTrue(all('Exchange' in v.caption for v in media[2:]))
+        await self.kit.send_cards(self.bot,123)
+        self.assertEqual([v.media for v in self.bot.send_media_group.call_args.kwargs['media']], ['cached-one', 'cached-two'])
+        await self.kit.send_exchange(self.bot,123)
+        self.assertEqual([v.media for v in self.bot.send_media_group.call_args.kwargs['media']], ['third', 'fourth'])
 
     async def test_old_video_cache_is_not_used_for_documents(self):
         import hashlib
