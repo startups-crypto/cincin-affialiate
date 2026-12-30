@@ -66,45 +66,55 @@ class MaterialTests(IsolatedAsyncioTestCase):
     def add_exchange_assets(self):
         folder=self.root/'assets/exchange'
         folder.mkdir()
-        (folder/'banner.mp4').write_bytes(b'exchange-banner')
-        (folder/'card.mp4').write_bytes(b'exchange-card')
+        (folder/'CinCin2_Crypto.mov').write_bytes(b'exchange-banner')
 
     async def test_exchange_sends_crypto_captions(self):
         self.add_exchange_assets()
         await self.kit.send_exchange(self.bot,123)
         media=self.bot.send_media_group.call_args.kwargs['media']
         self.assertEqual(len(media),2)
-        self.assertEqual([v.media.filename for v in media], ['CinCin_exchange_banner.mp4', 'CinCin_exchange_card.mp4'])
+        self.assertEqual([v.media.filename for v in media], ['CinCin2_Crypto.mov', 'CinCin_3.mov'])
         self.assertTrue(all('CinCin Exchange' in v.caption for v in media))
         self.assertTrue(all('СБП' not in v.caption for v in media))
 
-    async def test_exchange_does_not_reuse_cards_banner_cache(self):
+        self.assertTrue(all(v.type == 'document' and v.disable_content_type_detection for v in media))
+
+    async def test_exchange_reuses_only_the_shared_cards_file(self):
         self.add_exchange_assets()
         await self.kit.send_cards(self.bot,123)
         await self.kit.send_exchange(self.bot,123)
-        self.assertTrue(all(isinstance(v.media,InputFile) for v in self.bot.send_media_group.call_args.kwargs['media']))
-        self.assertEqual(len(self.store.rows('SELECT * FROM material_files')),4)
+        crypto, shared = self.bot.send_media_group.call_args.kwargs['media']
+        self.assertEqual(crypto.media.filename, 'CinCin2_Crypto.mov')
+        self.assertEqual(shared.media, 'cached-one')
+        self.assertEqual(len(self.store.rows('SELECT * FROM material_files')),3)
+
+    async def test_exchange_does_not_depend_on_ruble_only_asset(self):
+        self.add_exchange_assets()
+        (self.root/'assets/cards/cincin1.mov').unlink()
+        await self.kit.send_exchange(self.bot,123)
+        self.assertEqual(len(self.bot.send_media_group.call_args.kwargs['media']),2)
 
     async def test_unknown_direction_sends_nothing(self):
         with self.assertRaises(ValueError):
             await self.kit.send(self.bot,123,'unknown')
         self.bot.send_media_group.assert_not_awaited()
 
-    async def test_all_materials_are_four_named_documents(self):
+    async def test_all_materials_send_shared_document_once(self):
         self.add_exchange_assets()
-        self.bot.send_media_group.return_value=self.messages+[NS(document=NS(file_id='third')), NS(document=NS(file_id='fourth'))]
+        self.bot.send_media_group.return_value=self.messages+[NS(document=NS(file_id='third'))]
         await self.kit.send_all(self.bot,123)
         media=self.bot.send_media_group.call_args.kwargs['media']
-        self.assertEqual(len(media),4)
+        self.assertEqual(len(media),3)
         self.assertTrue(all(v.type=='document' for v in media))
         self.assertEqual([v.media.filename for v in media], [
-            'CinCin_3.mov', 'cincin1.mov', 'CinCin_exchange_banner.mp4', 'CinCin_exchange_card.mp4'])
-        self.assertTrue(all('СБП' in v.caption for v in media[:2]))
-        self.assertTrue(all('Exchange' in v.caption for v in media[2:]))
+            'CinCin_3.mov', 'cincin1.mov', 'CinCin2_Crypto.mov'])
+        self.assertIn('Cards и CinCin Exchange', media[0].caption)
+        self.assertIn('СБП', media[1].caption)
+        self.assertIn('Exchange', media[2].caption)
         await self.kit.send_cards(self.bot,123)
         self.assertEqual([v.media for v in self.bot.send_media_group.call_args.kwargs['media']], ['cached-one', 'cached-two'])
         await self.kit.send_exchange(self.bot,123)
-        self.assertEqual([v.media for v in self.bot.send_media_group.call_args.kwargs['media']], ['third', 'fourth'])
+        self.assertEqual([v.media for v in self.bot.send_media_group.call_args.kwargs['media']], ['third', 'cached-one'])
 
     async def test_old_video_cache_is_not_used_for_documents(self):
         import hashlib

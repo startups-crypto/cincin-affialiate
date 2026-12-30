@@ -24,20 +24,33 @@ class MaterialKit:
         return await self.send(bot,uid,'all')
 
     async def send(self, bot, uid, direction):
+        folder = self.root / 'assets'
+        shared = folder / 'cards/CinCin_3.mov'
+        cards = folder / 'cards/cincin1.mov'
+        crypto = folder / 'exchange/CinCin2_Crypto.mov'
+        rules = ('\n\nИспользуйте эти материалы для своих роликов. Баннер должен присутствовать '
+                 'на протяжении всего видео, а ваша партнёрская ссылка — в описании.')
+        cards_title = 'CinCin Cards — пополнение рублями РФ через СБП.'
+        exchange_title = 'CinCin Exchange — пополнение криптовалютой.'
         catalog = {
-            'cards': ('CinCin Cards', 'пополнение рублями РФ через СБП', ('CinCin_3.mov', 'cincin1.mov')),
-            'exchange': ('CinCin Exchange', 'пополнение криптовалютой', ('banner.mp4', 'card.mp4')),
+            'cards': [
+                (shared, '🎬 Материалы ' + cards_title + rules),
+                (cards, '🎬 Дополнительный материал ' + cards_title),
+            ],
+            'exchange': [
+                (crypto, '🎬 Материалы ' + exchange_title + rules),
+                (shared, '🎬 Дополнительный материал ' + exchange_title),
+            ],
+            'all': [
+                (shared, '🎬 Общий баннер для CinCin Cards и CinCin Exchange.' + rules),
+                (cards, '🎬 ' + cards_title),
+                (crypto, '🎬 ' + exchange_title),
+            ],
         }
-        if direction not in (*catalog,'all'):raise ValueError('Неизвестное направление материалов.')
+        if direction not in catalog:
+            raise ValueError('Неизвестное направление материалов.')
         async with self.lock:
-            assets, captions = [], []
-            for kind in (catalog if direction == 'all' else (direction,)):
-                brand, description, names = catalog[kind]
-                assets.extend(self.root / 'assets' / kind / name for name in names)
-                captions.extend([
-                    f'🎬 Материалы {brand} — {description}.\n\nИспользуйте эти материалы для своих роликов. Баннер должен присутствовать на протяжении всего видео, а ваша партнёрская ссылка — в описании.',
-                    f'🎬 Дополнительный материал {brand} — {description}.',
-                ])
+            assets, captions = zip(*catalog[direction])
             keys=[];cached=[]
             for path in assets:
                 if not path.is_file() or path.stat().st_size>50*1024*1024:
@@ -50,9 +63,8 @@ class MaterialKit:
             with ExitStack() as stack:
                 media = []
                 for path, file_id, caption in zip(assets, cached, captions):
-                    filename = path.name if path.parent.name == 'cards' else f'CinCin_exchange_{path.name}'
                     document = file_id or InputFile(stack.enter_context(path.open('rb')),
-                                                    filename=filename, attach=True, read_file_handle=False)
+                                                    filename=path.name, attach=True, read_file_handle=False)
                     media.append(InputMediaDocument(document, caption=caption, disable_content_type_detection=True))
                 try:
                     messages=await bot.send_media_group(chat_id=uid,media=media,write_timeout=120,read_timeout=120)
